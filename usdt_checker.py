@@ -27,13 +27,71 @@ console = Console()
 
 # ----- Config -----------------------------------------------------------------
 
+# Per-chain config: list of RPCs (fallback in order), USDT contract, decimals,
+# and batch size (smaller for stricter RPCs like ETH/Polygon publics).
 CHAINS = {
-    "ETH":  {"rpc": "https://eth.llamarpc.com",         "usdt": "0xdAC17F958D2ee523a2206206994597C13D831ec7", "decimals": 6},
-    "BSC":  {"rpc": "https://bsc-dataseed.binance.org", "usdt": "0x55d398326f99059fF775485246999027B3197955", "decimals": 18},
-    "BASE": {"rpc": "https://mainnet.base.org",         "usdt": "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2", "decimals": 6},
-    "ARB":  {"rpc": "https://arb1.arbitrum.io/rpc",     "usdt": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", "decimals": 6},
-    "OP":   {"rpc": "https://mainnet.optimism.io",      "usdt": "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", "decimals": 6},
-    "POLY": {"rpc": "https://polygon-rpc.com",          "usdt": "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", "decimals": 6},
+    "ETH": {
+        "rpcs": [
+            "https://ethereum-rpc.publicnode.com",
+            "https://rpc.ankr.com/eth",
+            "https://eth.llamarpc.com",
+            "https://cloudflare-eth.com",
+        ],
+        "usdt": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+        "decimals": 6,
+        "batch": 100,
+    },
+    "BSC": {
+        "rpcs": [
+            "https://bsc-dataseed.binance.org",
+            "https://bsc-rpc.publicnode.com",
+            "https://rpc.ankr.com/bsc",
+        ],
+        "usdt": "0x55d398326f99059fF775485246999027B3197955",
+        "decimals": 18,
+        "batch": 400,
+    },
+    "BASE": {
+        "rpcs": [
+            "https://mainnet.base.org",
+            "https://base-rpc.publicnode.com",
+            "https://base.llamarpc.com",
+        ],
+        "usdt": "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2",
+        "decimals": 6,
+        "batch": 400,
+    },
+    "ARB": {
+        "rpcs": [
+            "https://arb1.arbitrum.io/rpc",
+            "https://arbitrum-one-rpc.publicnode.com",
+            "https://rpc.ankr.com/arbitrum",
+        ],
+        "usdt": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+        "decimals": 6,
+        "batch": 400,
+    },
+    "OP": {
+        "rpcs": [
+            "https://mainnet.optimism.io",
+            "https://optimism-rpc.publicnode.com",
+            "https://rpc.ankr.com/optimism",
+        ],
+        "usdt": "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58",
+        "decimals": 6,
+        "batch": 400,
+    },
+    "POLY": {
+        "rpcs": [
+            "https://polygon-rpc.com",
+            "https://polygon-bor-rpc.publicnode.com",
+            "https://rpc.ankr.com/polygon",
+            "https://polygon.llamarpc.com",
+        ],
+        "usdt": "0xc2132D05D31c914a87C6611C10748AEb04B58e8F",
+        "decimals": 6,
+        "batch": 100,
+    },
 }
 
 # Multicall3 deployed at the same address on every major EVM chain.
@@ -62,8 +120,8 @@ MULTICALL3_ABI = [{
     "type": "function",
 }]
 
-BATCH_SIZE = 400      # addresses per multicall (kalau RPC ngeluh, turunin ke 200)
-MAX_RETRIES = 4
+BATCH_SIZE = 400      # default; bisa di-override per-chain via cfg["batch"]
+MAX_RETRIES = 3       # retry per RPC sebelum pindah ke RPC berikutnya
 INPUT_FILE = "PKEVM.txt"
 OUTPUT_CSV = "balances.csv"
 
@@ -86,17 +144,23 @@ def encode_balance_of(address: str) -> bytes:
     return BALANCE_OF_SELECTOR + addr_bytes
 
 
-def check_chain(name: str, cfg: dict, addresses: list, on_progress=None) -> list:
-    """Return list of balances (float | None) parallel to `addresses`."""
-    w3 = Web3(Web3.HTTPProvider(cfg["rpc"], request_kwargs={"timeout": 30}))
-    multicall = w3.eth.contract(
-        address=Web3.to_checksum_address(MULTICALL3),
-        abi=MULTICALL3_ABI,
-    )
+def _build_w3(rpc: str) -> Web3:
+    return Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 30}))
+
+
+def check_chain(name: str, cfg: dict, addresses: list, on_progress=None) -> tuple:
+    """
+    Return (balances, errors) where:
+      - balances: list of float|None parallel to `addresses`
+      - errors: list[str] of human-readable error messages (empty if all good)
+    """
+    rpcs = cfg["rpcs"]
     usdt_address = Web3.to_checksum_address(cfg["usdt"])
     decimals = cfg["decimals"]
+    batch_size = cfg.get("batch", BATCH_SIZE)
 
     results = [None] * len(addresses)
+    errors: list = []
 
     # Build calls only for valid addresses, remember original index
     calls = []
@@ -111,38 +175,66 @@ def check_chain(name: str, cfg: dict, addresses: list, on_progress=None) -> list
         except Exception:
             results[i] = None
 
-    done = 0
-    for start in range(0, len(calls), BATCH_SIZE):
-        batch = calls[start:start + BATCH_SIZE]
-        batch_idx = indices[start:start + BATCH_SIZE]
+    # Start with first RPC, rotate on persistent failure
+    rpc_idx = 0
+    w3 = _build_w3(rpcs[rpc_idx])
+    multicall = w3.eth.contract(
+        address=Web3.to_checksum_address(MULTICALL3),
+        abi=MULTICALL3_ABI,
+    )
 
+    done = 0
+    for start in range(0, len(calls), batch_size):
+        batch = calls[start:start + batch_size]
+        batch_idx = indices[start:start + batch_size]
+
+        success = False
         last_err = None
-        for attempt in range(MAX_RETRIES):
-            try:
-                ret = multicall.functions.aggregate3(batch).call()
-                for j, (success, data) in enumerate(ret):
-                    orig_i = batch_idx[j]
-                    if success and data:
-                        try:
-                            raw = int.from_bytes(data, "big")
-                            results[orig_i] = raw / (10 ** decimals)
-                        except Exception:
-                            results[orig_i] = None
-                    else:
-                        results[orig_i] = 0.0
-                break
-            except Exception as e:
-                last_err = e
-                time.sleep(1.5 * (attempt + 1))
-        else:
-            # All retries failed — leave those slots as None
-            console.print(f"[red]  {name}: batch {start}-{start+len(batch)} failed: {last_err}[/red]")
+
+        # Try each RPC, with MAX_RETRIES per RPC
+        attempts_left = list(range(rpc_idx, len(rpcs)))
+        for try_rpc_idx in attempts_left:
+            if try_rpc_idx != rpc_idx:
+                # switch to a new RPC
+                rpc_idx = try_rpc_idx
+                w3 = _build_w3(rpcs[rpc_idx])
+                multicall = w3.eth.contract(
+                    address=Web3.to_checksum_address(MULTICALL3),
+                    abi=MULTICALL3_ABI,
+                )
+
+            for attempt in range(MAX_RETRIES):
+                try:
+                    ret = multicall.functions.aggregate3(batch).call()
+                    for j, (call_ok, data) in enumerate(ret):
+                        orig_i = batch_idx[j]
+                        if call_ok and data:
+                            try:
+                                raw = int.from_bytes(data, "big")
+                                results[orig_i] = raw / (10 ** decimals)
+                            except Exception:
+                                results[orig_i] = None
+                        else:
+                            results[orig_i] = 0.0
+                    success = True
+                    break
+                except Exception as e:
+                    last_err = e
+                    time.sleep(1.0 * (attempt + 1))
+            if success:
+                break  # don't try next RPC
+
+        if not success:
+            errors.append(
+                f"{name}: batch {start}-{start + len(batch)} failed on all "
+                f"{len(rpcs)} RPCs (last error: {type(last_err).__name__}: {last_err})"
+            )
 
         done += len(batch)
         if on_progress:
             on_progress(done)
 
-    return results
+    return results, errors
 
 
 # ----- Output -----------------------------------------------------------------
@@ -218,6 +310,7 @@ def main():
 
     # Step 2: query each chain in parallel (1 thread per chain)
     balances = {}
+    all_errors: list = []
     with Progress(
         SpinnerColumn(),
         TextColumn("[bold]{task.description}"),
@@ -232,18 +325,25 @@ def main():
         }
 
         def run(name, cfg):
-            res = check_chain(
+            res, errs = check_chain(
                 name, cfg, addresses,
                 on_progress=lambda d: progress.update(tasks[name], completed=d),
             )
             progress.update(tasks[name], completed=valid)
-            return name, res
+            return name, res, errs
 
         with ThreadPoolExecutor(max_workers=len(CHAINS)) as ex:
             futures = [ex.submit(run, n, c) for n, c in CHAINS.items()]
             for fut in futures:
-                name, res = fut.result()
+                name, res, errs = fut.result()
                 balances[name] = res
+                all_errors.extend(errs)
+
+    # Print errors after Progress closed (so they're not hidden)
+    if all_errors:
+        console.print()
+        for err in all_errors:
+            console.print(f"[red]✗ {err}[/red]")
 
     # Step 3: render
     console.print()
